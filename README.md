@@ -159,9 +159,9 @@ python app.py            # open http://127.0.0.1:7860
 python app.py --share    # temporary public link
 ```
 
-Upload or paste an image and get **FAULTY / NOT FAULTY** with the defect type. The defect is marked with red boxes on the image, and a **Download report (PDF)** button gives a one-page report for that image: verdict, defect type, scores, the marked image, and a suggested priority and action. The "Many images" tab checks a batch, shows the faulty images with their boxes, and exports a CSV plus one combined PDF report.
+Upload or paste an image and get **FAULTY / NOT FAULTY** with the defect type. For a faulty image, the defect is marked with red boxes and shown on a heatmap. A **Download report (PDF)** button gives a one-page report for the image: verdict, defect type, scores, the marked image and heatmap, and a suggested priority and action. The "Many images" tab checks a batch, shows each faulty image with its boxes and heatmap, and exports a CSV plus one combined PDF report.
 
-The model labels the whole image and does not output boxes. The boxes come from its class activation map (equivalent to Grad-CAM for this architecture), so treat them as approximate pointers to the defect. From Python: `detector.predict("image.jpg", locate=True)` adds `"regions"` (boxes in image pixels). See [DEPLOY.md](DEPLOY.md) for free permanent hosting on Render.
+The model labels the whole image and does not output boxes. The boxes come from its class activation map (equivalent to Grad-CAM for this architecture), so treat them as approximate pointers to the defect. From Python: `detector.predict("image.jpg", locate=True)` adds `"regions"` (boxes in image pixels) and `"activation_map"` (for `localize.heatmap_overlay`). See [DEPLOY.md](DEPLOY.md) for free permanent hosting on Render.
 
 ## How the model works
 

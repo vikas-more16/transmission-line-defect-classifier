@@ -1,4 +1,4 @@
-"""Turn the model's class activation map into boxes around the defect, and draw them in red.
+"""Turn the model's class activation map into boxes around the defect (drawn in red) and a heatmap.
 
 The classifier only labels the whole image; the activation map shows which parts of the image drove the
 defect score. Boxes are therefore approximate pointers to the defect, not measured outlines.
@@ -72,6 +72,30 @@ def find_regions(cam, width, height):
     return [r for j, r in enumerate(regions) if j == 0 or r["peak"] >= SECONDARY_PEAK][:MAX_BOXES]
 
 
+def _fit(img, max_side):
+    img = img.convert("RGB")
+    s = min(1.0, max_side / max(img.size))
+    if s < 1:
+        return img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS), s
+    return img.copy(), s
+
+
+def _jet(v):
+    """Jet colour map (blue -> cyan -> yellow -> red) for an array of values in 0..1, as uint8 RGB."""
+    rgb = np.stack([1.5 - np.abs(4 * v - 3), 1.5 - np.abs(4 * v - 2), 1.5 - np.abs(4 * v - 1)], axis=-1)
+    return (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+
+
+def heatmap_overlay(img, activation_map, max_side=1280, alpha=0.45):
+    """Return a copy of img (downscaled to max_side) with the activation map blended on top in jet colours:
+    red where the defect score came from, blue where nothing contributed."""
+    img, _ = _fit(img, max_side)
+    cam = torch.tensor(activation_map, dtype=torch.float32)[None, None]
+    cam = F.interpolate(cam, size=(img.height, img.width), mode="bilinear", align_corners=False)[0, 0].numpy()
+    cam = np.clip(cam / max(float(cam.max()), 1e-8), 0, 1)
+    return Image.blend(img, Image.fromarray(_jet(cam)), alpha)
+
+
 def _font(size):
     for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
               "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
@@ -82,12 +106,7 @@ def _font(size):
 
 def draw_regions(img, regions, label, max_side=1280):
     """Return a copy of img (downscaled to max_side) with a red box and tag "D1: label" per region."""
-    img = img.convert("RGB")
-    s = min(1.0, max_side / max(img.size))
-    if s < 1:
-        img = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
-    else:
-        img = img.copy()
+    img, s = _fit(img, max_side)
     d = ImageDraw.Draw(img)
     W, H = img.size
     lw = max(3, round(max(W, H) / 200))

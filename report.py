@@ -2,7 +2,8 @@
 
 build_report(entries, out_path) writes one report: a single-image report for one entry, or a batch report
 (summary table + a section per faulty image) for several. Each entry is a dict:
-    {"name": original file name, "result": FaultDetector.predict(..., locate=True), "image": annotated JPEG path}
+    {"name": original file name, "result": FaultDetector.predict(..., locate=True),
+     "image": JPEG with the defect marked, "heatmap": heatmap JPEG or None}
 reportlab is imported lazily so the app's start-up memory does not grow until the first report is made.
 """
 from datetime import datetime, timezone
@@ -40,9 +41,9 @@ METHOD_NOTE = (
     "<b>How to read this report.</b> The verdict comes from an EfficientNet-B0 classifier trained on the InsPLAD "
     "power-line dataset. On 6,417 held-out test images it reached ROC-AUC 0.995 and caught 96% of faults. "
     "An image is flagged FAULTY when its fault probability is at or above the threshold shown. "
-    "The model labels the whole image and does not output boxes. The red boxes come from its activation map, "
-    "which shows the parts of the image that drove the defect score. Treat them as approximate pointers, not "
-    "measured outlines. The model reports one defect type per image and was trained on five component types "
+    "The model labels the whole image and does not output boxes. The heatmap shows its activation map: the parts "
+    "of the image that drove the defect score (red strongest). The red boxes surround the strongest areas of that "
+    "map. Treat both as approximate pointers, not measured outlines. The model reports one defect type per image and was trained on five component types "
     "(glass insulator, lightning-rod suspension, polymer-insulator upper shackle, vari-grip, yoke suspension) "
     "in cropped single-component photos. Suggested priority and actions are general guidance based on the "
     "defect type, not model output. Confirm every finding by visual inspection before maintenance work is scheduled."
@@ -115,10 +116,29 @@ def build_report(entries, out_path):
         ]))
         return t
 
-    def caption(e):
+    def caption(e, explain=True):
         r = e["result"]
-        boxes = " Red boxes mark where the model found the defect." if r.get("regions") else ""
+        boxes = " Red boxes mark where the model found the defect." if explain and r.get("regions") else ""
         return Paragraph(f"File: {escape(e['name'])} ({r['width']} x {r['height']} px).{boxes}", SMALL)
+
+    HEAT_LABEL = "<b>Heatmap</b>: red = where the defect score came from, blue = no contribution"
+
+    def pictures(e):
+        """Single report: marked image, plus the heatmap beside it (or below it, for wide images)."""
+        if not e.get("heatmap"):
+            return [img_flowable(e["image"], page_w, 118 * mm), caption(e)]
+        w, h = PILImage.open(e["image"]).size
+        half = (page_w - 4 * mm) / 2
+        if half * h / w >= 60 * mm:  # tall enough to sit side by side
+            t = Table([[img_flowable(e["image"], half, 100 * mm), img_flowable(e["heatmap"], half, 100 * mm)],
+                       [Paragraph("<b>Defects marked</b> (red boxes)", SMALL), Paragraph(HEAT_LABEL, SMALL)]],
+                      colWidths=[page_w / 2, page_w / 2])
+            t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                   ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1),
+                                   ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
+            return [t, caption(e)]
+        return [img_flowable(e["image"], page_w, 62 * mm), Spacer(1, 3),
+                img_flowable(e["heatmap"], page_w, 62 * mm), Paragraph(HEAT_LABEL, SMALL), caption(e)]
 
     def about(r):
         i = info(r)
@@ -152,7 +172,7 @@ def build_report(entries, out_path):
         story += [
             Paragraph(f"Generated {generated}  |  Image: {escape(e['name'])}", SUB), Spacer(1, 8),
             banner(r), Spacer(1, 8),
-            img_flowable(e["image"], page_w, 118 * mm), caption(e), Spacer(1, 6),
+            *pictures(e), Spacer(1, 6),
             details_table(r, [32 * mm, page_w - 32 * mm]), Spacer(1, 6),
             *about(r), Spacer(1, 8),
             Paragraph(METHOD_NOTE, SMALL),
@@ -189,10 +209,19 @@ def build_report(entries, out_path):
         for e in faulty:
             r = e["result"]
             n = entries.index(e) + 1
-            left = [img_flowable(e["image"], 82 * mm, 82 * mm), caption(e)]
-            pair = Table([[left, details_table(r, [27 * mm, 63 * mm])]], colWidths=[84 * mm, 90 * mm])
+            pics = [e["image"]] + ([e["heatmap"]] if e.get("heatmap") else [])
+            labels = ["<b>Defects marked</b>", "<b>Heatmap</b> (red = defect)"][:len(pics)]
+            grid = Table([[img_flowable(p, 55 * mm, 70 * mm) for p in pics], [Paragraph(t, SMALL) for t in labels]],
+                         colWidths=[56 * mm] * len(pics))
+            grid.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                      ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1),
+                                      ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
+            left_w = 56 * mm * len(pics) + 4 * mm  # 4 mm gap before the details table
+            pair = Table([[[grid, caption(e, explain=False)], details_table(r, [22 * mm, page_w - left_w - 22 * mm])]],
+                         colWidths=[left_w, page_w - left_w])
             pair.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
-                                      ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+                                      ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                      ("RIGHTPADDING", (0, 0), (0, -1), 4 * mm)]))
             story.append(KeepTogether([
                 Paragraph(f"{n}. {escape(e['name'])}: {info(r)['title']}", H2), pair, Spacer(1, 4),
                 *about(r), Spacer(1, 6),

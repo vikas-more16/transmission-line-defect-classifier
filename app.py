@@ -17,7 +17,7 @@ import gradio as gr
 from PIL import Image, ImageOps
 
 from config import ROOT
-from localize import draw_regions
+from localize import draw_regions, heatmap_overlay
 from predict import FaultDetector
 from report import build_report
 
@@ -69,24 +69,36 @@ def safe_stem(path):
 
 
 def analyse(path, out_dir, prefix=""):
-    """Classify one image, mark the defect with red boxes and save the marked copy. Returns a report entry."""
+    """Classify one image; save a copy with the defect marked by red boxes and, if faulty, a heatmap.
+    Returns a report entry."""
     img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
     r = detector.predict(img, locate=True)
-    marked = draw_regions(img, r["regions"], BOX_LABELS.get(r["defect_type"], ""))
-    marked_path = out_dir / f"{prefix}{safe_stem(path)}_marked.jpg"
-    marked.save(marked_path, quality=90)
-    return {"name": Path(path).name, "result": r, "image": str(marked_path)}
+    stem = f"{prefix}{safe_stem(path)}"
+    marked_path = out_dir / f"{stem}_marked.jpg"
+    draw_regions(img, r["regions"], BOX_LABELS.get(r["defect_type"], "")).save(marked_path, quality=90)
+    heat_path = None
+    if r["activation_map"] is not None:
+        heat_path = out_dir / f"{stem}_heatmap.jpg"
+        heatmap_overlay(img, r["activation_map"]).save(heat_path, quality=90)
+    return {"name": Path(path).name, "result": r, "image": str(marked_path),
+            "heatmap": str(heat_path) if heat_path else None}
+
+
+def empty_outputs():
+    return (EMPTY_VERDICT, None, None, gr.Image(value=None, visible=False),
+            gr.DownloadButton(value=None, interactive=False))
 
 
 def classify(path):
     if path is None:
-        return EMPTY_VERDICT, None, None, gr.DownloadButton(value=None, interactive=False)
+        return empty_outputs()
     out = new_output_dir()
     e = analyse(path, out)
     r = e["result"]
     pdf = build_report([e], out / f"defect_report_{safe_stem(path)}.pdf")
     probs = {DEFECT_NAMES[c]: p for c, p in r["class_probabilities"].items()}
-    return verdict_html(r), probs, e["image"], gr.DownloadButton(value=pdf, interactive=True)
+    heat = gr.Image(value=e["heatmap"], visible=e["heatmap"] is not None)
+    return verdict_html(r), probs, e["image"], heat, gr.DownloadButton(value=pdf, interactive=True)
 
 
 def classify_batch(files):
@@ -106,8 +118,11 @@ def classify_batch(files):
         w = csv.writer(fh)
         w.writerow(["image", "verdict", "defect", "fault_probability"])
         w.writerows(rows)
-    gallery = [(e["image"], f"{e['name']}: {DEFECT_NAMES[e['result']['defect_type']]}")
-               for e in entries if e["result"]["faulty"]]
+    gallery = []
+    for e in entries:
+        if e["result"]["faulty"]:
+            caption = f"{e['name']}: {DEFECT_NAMES[e['result']['defect_type']]}"
+            gallery += [(e["image"], caption), (e["heatmap"], f"{caption} (heatmap)")]
     pdf = build_report(entries, out / "defect_report.pdf")
     return rows, str(csv_path), gallery, pdf
 
@@ -116,8 +131,8 @@ with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 
     gr.Markdown(
         "# ⚡ Transmission Line Defect Classifier\n"
         "Upload a drone image of a power-line component and the model tells you whether it is "
-        "**faulty** or **not faulty**, and which defect it found. Defects are marked with **red boxes**, "
-        "and you can download a **PDF report** for the image.\n\n"
+        "**faulty** or **not faulty**, and which defect it found. Defects are marked with **red boxes** and shown on "
+        "a **heatmap**, and you can download a **PDF report** for the image.\n\n"
         "Works best on **cropped images of a single component**: glass insulator, lightning-rod suspension, "
         "polymer-insulator upper shackle, vari-grip or yoke suspension."
     )
@@ -131,23 +146,26 @@ with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 
                     run_btn = gr.Button("Check for faults", variant="primary")
             with gr.Column(scale=1):
                 verdict = gr.HTML(EMPTY_VERDICT)
-                marked = gr.Image(label="Defects marked (red boxes)", height=380, interactive=False)
+                with gr.Row():
+                    marked = gr.Image(label="Defects marked (red boxes)", height=380, interactive=False)
+                    heatmap = gr.Image(label="Heatmap (red = defect area)", height=380,
+                                       interactive=False, visible=False)
                 report_btn = gr.DownloadButton("Download report (PDF)", variant="primary", interactive=False)
                 probs = gr.Label(label="Class probabilities", num_top_classes=4)
         if EXAMPLES:
             gr.Examples(EXAMPLES, inputs=img, label="Try an example (from the unseen test set)")
-        outputs = [verdict, probs, marked, report_btn]
+        outputs = [verdict, probs, marked, heatmap, report_btn]
         run_btn.click(classify, img, outputs)
         img.upload(classify, img, outputs)
-        clear_btn.click(lambda: (None, EMPTY_VERDICT, None, None, gr.DownloadButton(value=None, interactive=False)),
-                        None, [img, *outputs])
+        clear_btn.click(lambda: (None, *empty_outputs()), None, [img, *outputs])
 
     with gr.Tab("Many images"):
         files = gr.File(file_count="multiple", file_types=["image"], label="Upload several images")
         batch_btn = gr.Button("Check all", variant="primary")
         table = gr.Dataframe(headers=["image", "verdict", "defect", "fault probability"], label="Results",
                              interactive=False)
-        gallery = gr.Gallery(label="Faulty images (defects marked with red boxes)", columns=4, height="auto")
+        gallery = gr.Gallery(label="Faulty images: defects marked with red boxes, each followed by its heatmap",
+                             columns=4, height="auto")
         with gr.Row():
             csv_out = gr.File(label="Download results (CSV)")
             pdf_out = gr.File(label="Download report (PDF)")
