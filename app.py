@@ -7,20 +7,28 @@ Render / Hugging Face: this file is the entry point (see DEPLOY.md)
 import argparse
 import csv
 import os
+import re
+import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import gradio as gr
+from PIL import Image, ImageOps
 
 from config import ROOT
+from localize import draw_regions
 from predict import FaultDetector
+from report import build_report
 
 # Prefer the TorchScript export (much lower RAM on the server); fall back to the training checkpoint.
 MODEL_PATH = ROOT / "models" / "best_traced.pt"
 detector = FaultDetector(MODEL_PATH if MODEL_PATH.exists() else ROOT / "models" / "best.pt")
 
 DEFECT_NAMES = {"good": "Good", "rust": "Rust / corrosion", "missing-cap": "Missing cap", "bird-nest": "Bird nest"}
+BOX_LABELS = {"rust": "rust", "missing-cap": "missing cap", "bird-nest": "bird nest"}
 EXAMPLES = sorted(str(p) for p in (ROOT / "examples").glob("*.jpg"))
+OUT_ROOT = Path(tempfile.gettempdir()) / "fault_reports"   # per-request folders, removed after an hour
 
 CSS = """
 .verdict {border-radius: 14px; padding: 22px 24px; color: #fff; text-align: center;}
@@ -43,67 +51,112 @@ def verdict_html(r):
             f'<div class="sub">Fault probability {pct}</div></div>')
 
 
-def classify(image):
-    if image is None:
-        return EMPTY_VERDICT, None
-    r = detector.predict(image)
+def new_output_dir():
+    """A fresh folder for this request's files; folders older than an hour are deleted."""
+    OUT_ROOT.mkdir(exist_ok=True)
+    cutoff = time.time() - 3600
+    for d in OUT_ROOT.iterdir():
+        try:
+            if d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+        except FileNotFoundError:
+            pass
+    return Path(tempfile.mkdtemp(dir=OUT_ROOT))
+
+
+def safe_stem(path):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", Path(path).stem).strip("_")[:60] or "image"
+
+
+def analyse(path, out_dir, prefix=""):
+    """Classify one image, mark the defect with red boxes and save the marked copy. Returns a report entry."""
+    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    r = detector.predict(img, locate=True)
+    marked = draw_regions(img, r["regions"], BOX_LABELS.get(r["defect_type"], ""))
+    marked_path = out_dir / f"{prefix}{safe_stem(path)}_marked.jpg"
+    marked.save(marked_path, quality=90)
+    return {"name": Path(path).name, "result": r, "image": str(marked_path)}
+
+
+def classify(path):
+    if path is None:
+        return EMPTY_VERDICT, None, None, gr.DownloadButton(value=None, interactive=False)
+    out = new_output_dir()
+    e = analyse(path, out)
+    r = e["result"]
+    pdf = build_report([e], out / f"defect_report_{safe_stem(path)}.pdf")
     probs = {DEFECT_NAMES[c]: p for c, p in r["class_probabilities"].items()}
-    return verdict_html(r), probs
+    return verdict_html(r), probs, e["image"], gr.DownloadButton(value=pdf, interactive=True)
 
 
 def classify_batch(files):
     if not files:
-        return [], None
-    rows = []
-    for f in files:
+        return [], None, [], None
+    out = new_output_dir()
+    entries, rows = [], []
+    for i, f in enumerate(files, 1):
         path = Path(f if isinstance(f, str) else f.name)
-        r = detector.predict(path)
-        rows.append([path.name, r["label"], DEFECT_NAMES[r["defect_type"]] if r["faulty"] else "—",
+        e = analyse(path, out, prefix=f"{i:03d}_")
+        r = e["result"]
+        entries.append(e)
+        rows.append([e["name"], r["label"], DEFECT_NAMES[r["defect_type"]] if r["faulty"] else "—",
                      round(r["fault_probability"], 3)])
-    out = Path(tempfile.mkdtemp()) / "fault_predictions.csv"
-    with open(out, "w", newline="") as fh:
+    csv_path = out / "fault_predictions.csv"
+    with open(csv_path, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["image", "verdict", "defect", "fault_probability"])
         w.writerows(rows)
-    return rows, str(out)
+    gallery = [(e["image"], f"{e['name']}: {DEFECT_NAMES[e['result']['defect_type']]}")
+               for e in entries if e["result"]["faulty"]]
+    pdf = build_report(entries, out / "defect_report.pdf")
+    return rows, str(csv_path), gallery, pdf
 
 
-with gr.Blocks(title="Transmission Line Defect Classifier") as demo:
+with gr.Blocks(title="Transmission Line Defect Classifier", delete_cache=(3600, 3600)) as demo:
     gr.Markdown(
         "# ⚡ Transmission Line Defect Classifier\n"
         "Upload a drone image of a power-line component and the model tells you whether it is "
-        "**faulty** or **not faulty**, and which defect it found.\n\n"
+        "**faulty** or **not faulty**, and which defect it found. Defects are marked with **red boxes**, "
+        "and you can download a **PDF report** for the image.\n\n"
         "Works best on **cropped images of a single component**: glass insulator, lightning-rod suspension, "
         "polymer-insulator upper shackle, vari-grip or yoke suspension."
     )
     with gr.Tab("Single image"):
         with gr.Row():
             with gr.Column(scale=1):
-                img = gr.Image(type="pil", label="Component image", sources=["upload", "clipboard", "webcam"],
+                img = gr.Image(type="filepath", label="Component image", sources=["upload", "clipboard", "webcam"],
                                height=380)
                 with gr.Row():
                     clear_btn = gr.Button("Clear")
                     run_btn = gr.Button("Check for faults", variant="primary")
             with gr.Column(scale=1):
                 verdict = gr.HTML(EMPTY_VERDICT)
+                marked = gr.Image(label="Defects marked (red boxes)", height=380, interactive=False)
+                report_btn = gr.DownloadButton("Download report (PDF)", variant="primary", interactive=False)
                 probs = gr.Label(label="Class probabilities", num_top_classes=4)
         if EXAMPLES:
             gr.Examples(EXAMPLES, inputs=img, label="Try an example (from the unseen test set)")
-        run_btn.click(classify, img, [verdict, probs])
-        img.upload(classify, img, [verdict, probs])
-        clear_btn.click(lambda: (None, EMPTY_VERDICT, None), None, [img, verdict, probs])
+        outputs = [verdict, probs, marked, report_btn]
+        run_btn.click(classify, img, outputs)
+        img.upload(classify, img, outputs)
+        clear_btn.click(lambda: (None, EMPTY_VERDICT, None, None, gr.DownloadButton(value=None, interactive=False)),
+                        None, [img, *outputs])
 
     with gr.Tab("Many images"):
         files = gr.File(file_count="multiple", file_types=["image"], label="Upload several images")
         batch_btn = gr.Button("Check all", variant="primary")
         table = gr.Dataframe(headers=["image", "verdict", "defect", "fault probability"], label="Results",
                              interactive=False)
-        csv_out = gr.File(label="Download results (CSV)")
-        batch_btn.click(classify_batch, files, [table, csv_out])
+        gallery = gr.Gallery(label="Faulty images (defects marked with red boxes)", columns=4, height="auto")
+        with gr.Row():
+            csv_out = gr.File(label="Download results (CSV)")
+            pdf_out = gr.File(label="Download report (PDF)")
+        batch_btn.click(classify_batch, files, [table, csv_out, gallery, pdf_out])
 
     gr.Markdown(
         f"<small>Model: EfficientNet-B0 trained on the InsPLAD dataset · test ROC-AUC 0.995 · "
         f"catches 96% of faults · decision threshold {detector.threshold:.3f} · "
+        f"red boxes are approximate (from the model's activation map) · "
         f"running on {detector.device.type.upper()}</small>"
     )
 

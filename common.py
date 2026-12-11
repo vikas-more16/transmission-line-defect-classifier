@@ -19,6 +19,25 @@ def build_model(arch, pretrained=True):
     return timm.create_model(arch, pretrained=pretrained, num_classes=len(CLASSES))
 
 
+class WithCAM(torch.nn.Module):
+    """Wraps a timm classifier so one forward pass returns (logits, class activation maps).
+
+    The model ends in global average pooling + one linear layer, so Grad-CAM reduces to the classic CAM:
+    the classifier weights applied to the last feature map. No backward pass is needed, which keeps the
+    web app's memory and latency unchanged. cams has shape (batch, classes, h, w); h = w = img_size / 32.
+    """
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        feats = self.model.forward_features(x)
+        logits = self.model.forward_head(feats)
+        cams = torch.einsum("ck,bkhw->bchw", self.model.get_classifier().weight, feats)
+        return logits, cams
+
+
 def eval_transform(size=IMG_SIZE):
     """Resize + to-tensor + normalise. Same result as torchvision's Resize/ToTensor/Normalize on a PIL image
     (both use PIL's bilinear resize), without importing torchvision."""

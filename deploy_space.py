@@ -11,7 +11,7 @@ import shutil
 from config import ROOT
 
 BUILD = ROOT / "space_build"
-FILES = ["app.py", "predict.py", "common.py", "config.py", "models/best.pt"]
+FILES = ["app.py", "predict.py", "common.py", "config.py", "localize.py", "report.py", "models/best.pt"]
 
 SPACE_README = """---
 title: Transmission Line Defect Classifier
@@ -37,6 +37,7 @@ torch
 torchvision
 timm
 pillow
+reportlab
 """
 
 

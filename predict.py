@@ -14,7 +14,8 @@ from pathlib import Path
 
 import torch
 
-from common import ROOT, build_model, eval_transform, load_rgb
+from common import ROOT, WithCAM, build_model, eval_transform, load_rgb
+from localize import find_regions
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -36,27 +37,42 @@ class FaultDetector:
             meta = json.loads(extra["meta.json"])
         else:
             meta = torch.load(model_path, map_location=self.device)
-            self.model = build_model(meta["arch"], pretrained=False).to(self.device).eval()
-            self.model.load_state_dict(meta["state_dict"])
+            model = build_model(meta["arch"], pretrained=False)
+            model.load_state_dict(meta["state_dict"])
+            self.model = WithCAM(model).to(self.device).eval()
         self.classes, self.threshold = meta["classes"], meta["threshold"]
         self.tf = eval_transform(meta["img_size"])
 
     @torch.no_grad()
-    def predict(self, image):
-        """image: file path or PIL image. Returns a dict with the verdict and probabilities."""
+    def predict(self, image, locate=False):
+        """image: file path or PIL image. Returns a dict with the verdict and probabilities.
+        With locate=True it also returns the image size and, for a faulty image, "regions": boxes around
+        the defect found from the model's class activation map (see localize.py)."""
         img = load_rgb(image) if isinstance(image, (str, Path)) else image.convert("RGB")
         x = self.tf(img).unsqueeze(0).to(self.device)
-        logits = (self.model(x) + self.model(torch.flip(x, dims=[3]))) / 2
-        probs = torch.softmax(logits.float(), 1)[0].cpu()
+        out, out_flip = self.model(x), self.model(torch.flip(x, dims=[3]))
+        if isinstance(out, tuple):  # (logits, cams); older TorchScript exports return logits only
+            (logits, cams), (logits_f, cams_f) = out, out_flip
+            cams = (cams.relu() + torch.flip(cams_f.relu(), dims=[3])) / 2
+        else:
+            logits, logits_f, cams = out, out_flip, None
+        probs = torch.softmax(((logits + logits_f) / 2).float(), 1)[0].cpu()
         p_fault = float(1 - probs[0])
         faulty = p_fault >= self.threshold
-        return {
+        defect = int(probs[1:].argmax()) + 1
+        result = {
             "faulty": faulty,
             "label": "FAULTY" if faulty else "NOT FAULTY",
             "fault_probability": round(p_fault, 4),
-            "defect_type": self.classes[int(probs[1:].argmax()) + 1] if faulty else None,
+            "defect_type": self.classes[defect] if faulty else None,
             "class_probabilities": {c: round(float(p), 4) for c, p in zip(self.classes, probs)},
         }
+        if locate:
+            result["width"], result["height"] = img.size
+            result["threshold"] = round(float(self.threshold), 4)
+            result["regions"] = (find_regions(cams[0, defect].cpu(), *img.size)
+                                 if faulty and cams is not None else [])
+        return result
 
 
 def collect(paths):

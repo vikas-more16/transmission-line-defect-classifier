@@ -1,6 +1,6 @@
 # Deploying the web app
 
-The app (`app.py`) is a Gradio web page. You can upload a component image, paste one, or take one with a webcam, and it shows **FAULTY** or **NOT FAULTY** with the defect type. A second tab checks many images at once and lets you download the results as a CSV.
+The app (`app.py`) is a Gradio web page. You can upload a component image, paste one, or take one with a webcam, and it shows **FAULTY** or **NOT FAULTY** with the defect type, marks the defect with red boxes and offers a PDF report for that image. A second tab checks many images at once and lets you download the results as a CSV and a combined PDF report.
 
 | Option | Who can open it | How long it lasts | Your PC must stay on? | Cost |
 |---|---|---|---|---|
@@ -135,6 +135,8 @@ A running app, local or on Render, also works as an API:
 from gradio_client import Client, handle_file
 
 client = Client("https://transmission-line-defect-classifier.onrender.com/")   # or "http://127.0.0.1:7860/"
-verdict_html, probabilities = client.predict(handle_file("image.jpg"), api_name="/classify")
+verdict_html, probabilities, marked_image, report = client.predict(handle_file("image.jpg"), api_name="/classify")
 print(probabilities["label"])   # e.g. "Rust / corrosion" or "Good"
+print(marked_image)             # local path of the image with red boxes
+print(report["value"])          # local path of the downloaded PDF report
 ```

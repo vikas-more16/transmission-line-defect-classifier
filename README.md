@@ -37,6 +37,8 @@ transmission-line-defect-classifier/
 ├── train.py           # trains the model and picks the decision threshold
 ├── evaluate.py        # full metrics on the test set
 ├── predict.py         # run the trained model on your own images
+├── localize.py        # boxes around the defect, from the model's class activation map
+├── report.py          # PDF defect reports made by the web app
 ├── app.py             # web UI (Gradio)
 ├── export_traced.py   # exports the model to TorchScript (low-RAM version used by the web app)
 ├── render.yaml        # Render deployment settings
@@ -157,7 +159,9 @@ python app.py            # open http://127.0.0.1:7860
 python app.py --share    # temporary public link
 ```
 
-Upload or paste an image and get **FAULTY / NOT FAULTY** with the defect type. The "Many images" tab checks a batch and exports a CSV. See [DEPLOY.md](DEPLOY.md) for free permanent hosting on Render.
+Upload or paste an image and get **FAULTY / NOT FAULTY** with the defect type. The defect is marked with red boxes on the image, and a **Download report (PDF)** button gives a one-page report for that image: verdict, defect type, scores, the marked image, and a suggested priority and action. The "Many images" tab checks a batch, shows the faulty images with their boxes, and exports a CSV plus one combined PDF report.
+
+The model labels the whole image and does not output boxes. The boxes come from its class activation map (equivalent to Grad-CAM for this architecture), so treat them as approximate pointers to the defect. From Python: `detector.predict("image.jpg", locate=True)` adds `"regions"` (boxes in image pixels). See [DEPLOY.md](DEPLOY.md) for free permanent hosting on Render.
 
 ## How the model works
 
